@@ -432,6 +432,44 @@ class Interpolator3D(AbstractInterpolator):
             **self.derivs,
         )
 
+    def coef(
+        self,
+        xq: jax.Array,
+        yq: jax.Array,
+        zq: jax.Array,
+        dx: int = 0,
+        dy: int = 0,
+        dz: int = 0,
+    ):
+        """get coefficients for 3d interpolation.
+
+        Parameters
+        ----------
+        xq, yq, zq : ndarray, shape(Nq,)
+            x, y, z query points where interpolation is desired
+        dx, dy, dz : int >= 0
+            Derivative to take in x, y, z directions.
+
+        Returns
+        -------
+        coef: ndarray, shape(Nq, ...)
+            coefficient matrix.
+        """
+        return coef3d(
+            xq,
+            yq,
+            zq,
+            self.x,
+            self.y,
+            self.z,
+            self.f,
+            self.method,
+            (dx, dy, dz),
+            self.extrap,
+            self.period,
+            **self.derivs,
+        )
+
 
 @partial(jit, static_argnames="method")
 def interp1d(
@@ -1082,6 +1120,292 @@ def interp3d(  # noqa: C901 - FIXME: break this up into simpler pieces
     fq = _extrap(zq, fq, z, lowz, highz)
 
     return fq.reshape(outshape)
+
+
+def coef3d(  # noqa: C901 - FIXME: break this up into simpler pieces
+    xq: jax.Array,
+    yq: jax.Array,
+    zq: jax.Array,
+    x: jax.Array,
+    y: jax.Array,
+    z: jax.Array,
+    f: jax.Array,
+    method: str = "cubic",
+    derivative: int = 0,
+    extrap: Union[bool, float, tuple] = False,
+    period: Union[None, float, tuple] = None,
+    **kwargs,
+):
+    """Interpolate a 3d function.
+
+    Parameters
+    ----------
+    xq : ndarray, shape(Nq,)
+        x query points where interpolation is desired
+    yq : ndarray, shape(Nq,)
+        y query points where interpolation is desired
+    zq : ndarray, shape(Nq,)
+        z query points where interpolation is desired
+    x : ndarray, shape(Nx,)
+        x coordinates of known function values ("knots")
+    y : ndarray, shape(Ny,)
+        y coordinates of known function values ("knots")
+    z : ndarray, shape(Nz,)
+        z coordinates of known function values ("knots")
+    f : ndarray, shape(Nx,Ny,Nz,...)
+        function values to interpolate
+    method : str
+        method of interpolation
+
+        - ``'nearest'``: nearest neighbor interpolation
+        - ``'linear'``: linear interpolation
+        - ``'cubic'``: C1 cubic splines (aka local splines)
+        - ``'cubic2'``: C2 cubic splines (aka natural splines)
+        - ``'catmull-rom'``: C1 cubic centripetal "tension" splines
+        - ``'cardinal'``: C1 cubic general tension splines. If used, can also pass
+          keyword parameter ``c`` in float[0,1] to specify tension
+        - ``'monotonic'``: C1 cubic splines that attempt to preserve monotonicity in the
+          data, and will not introduce new extrema in the interpolated points
+        - ``'monotonic-0'``: same as ``'monotonic'`` but with 0 first derivatives at
+          both endpoints
+        - ``'akima'``: C1 cubic splines that appear smooth and natural
+
+    derivative : int >= 0, array-like, shape(3,)
+        derivative order to calculate in x,y,z directions. Use a single value for the
+        same in all directions.
+    extrap : bool, float, array-like
+        whether to extrapolate values beyond knots (True) or return nan (False),
+        or a specified value to return for query points outside the bounds. Can
+        also be passed as an array or tuple to specify different conditions for
+        [[xlow, xhigh],[ylow,yhigh],[zlow,zhigh]]
+    period : float > 0, None, array-like, shape(3,)
+        periodicity of the function in x, y, z directions. None denotes no periodicity,
+        otherwise function is assumed to be periodic on the interval [0,period]. Use a
+        single value for the same in all directions.
+
+    Returns
+    -------
+    fq : ndarray, shape(Nq,...)
+        function value at query points
+
+    Notes
+    -----
+    For repeated interpolation given the same x, y, z, f data, recommend using
+    Interpolator3D which caches the calculation of the derivatives and spline
+    coefficients.
+
+    """
+    xq, yq, zq, x, y, z, f = map(asarray_inexact, (xq, yq, zq, x, y, z, f))
+    errorif(
+        (len(x) != f.shape[0]) or (x.ndim != 1),
+        ValueError,
+        "x and f must be arrays of equal length",
+    )
+    errorif(
+        (len(y) != f.shape[1]) or (y.ndim != 1),
+        ValueError,
+        "y and f must be arrays of equal length",
+    )
+    errorif(
+        (len(z) != f.shape[2]) or (z.ndim != 1),
+        ValueError,
+        "z and f must be arrays of equal length",
+    )
+    errorif(method not in METHODS_3D, ValueError, f"unknown method {method}")
+
+    xq, yq, zq = jnp.broadcast_arrays(xq, yq, zq)
+    outshape = xq.shape + f.shape[3:]
+
+    # Promote scalar query points to 1D array.
+    # Note this is done after the computation of outshape
+    # to make jax.grad work in the scalar case.
+    xq, yq, zq = map(jnp.atleast_1d, (xq, yq, zq))
+
+    fx = kwargs.pop("fx", None)
+    fy = kwargs.pop("fy", None)
+    fz = kwargs.pop("fz", None)
+    fxy = kwargs.pop("fxy", None)
+    fxz = kwargs.pop("fxz", None)
+    fyz = kwargs.pop("fyz", None)
+    fxyz = kwargs.pop("fxyz", None)
+
+    periodx, periody, periodz = _parse_ndarg(period, 3)
+    derivative_x, derivative_y, derivative_z = _parse_ndarg(derivative, 3)
+    lowx, highx, lowy, highy, lowz, highz = _parse_extrap(extrap, 3)
+
+    if periodx is not None:
+        xq, x, f, fx, fy, fz, fxy, fxz, fyz, fxyz = _make_periodic(
+            xq, x, periodx, 0, f, fx, fy, fz, fxy, fxz, fyz, fxyz
+        )
+        lowx = highx = True
+    if periody is not None:
+        yq, y, f, fx, fy, fz, fxy, fxz, fyz, fxyz = _make_periodic(
+            yq, y, periody, 1, f, fx, fy, fz, fxy, fxz, fyz, fxyz
+        )
+        lowy = highy = True
+    if periodz is not None:
+        zq, z, f, fx, fy, fz, fxy, fxz, fyz, fxyz = _make_periodic(
+            zq, z, periodz, 2, f, fx, fy, fz, fxy, fxz, fyz, fxyz
+        )
+        lowz = highz = True
+
+    if method == "nearest":
+
+        def derivative0():
+            # because of the regular spaced grid we know that the nearest point
+            # will be one of the 8 neighbors on the grid, so we first find those
+            # and then take the nearest one among them.
+            i = jnp.clip(jnp.searchsorted(x, xq, side="right"), 1, len(x) - 1)
+            j = jnp.clip(jnp.searchsorted(y, yq, side="right"), 1, len(y) - 1)
+            k = jnp.clip(jnp.searchsorted(z, zq, side="right"), 1, len(z) - 1)
+            neighbors_x = jnp.array(
+                [
+                    [x[i], x[i - 1], x[i], x[i - 1], x[i], x[i - 1], x[i], x[i - 1]],
+                    [y[j], y[j], y[j - 1], y[j - 1], y[j], y[j], y[j - 1], y[j - 1]],
+                    [z[k], z[k], z[k], z[k], z[k - 1], z[k - 1], z[k - 1], z[k - 1]],
+                ]
+            )
+            neighbors_f = jnp.array(
+                [
+                    f[i, j, k].T,
+                    f[i - 1, j, k].T,
+                    f[i, j - 1, k].T,
+                    f[i - 1, j - 1, k].T,
+                    f[i, j, k - 1].T,
+                    f[i - 1, j, k - 1].T,
+                    f[i, j - 1, k - 1].T,
+                    f[i - 1, j - 1, k - 1].T,
+                ]
+            )
+            xyzq = jnp.array([xq, yq, zq])
+            dist = jnp.linalg.norm(neighbors_x - xyzq[:, None, :], axis=0)
+            idx = jnp.argmin(dist, axis=0)
+            return jax.vmap(lambda a, b: jnp.take(a, b, axis=-1))(neighbors_f.T, idx)
+
+        def derivative1():
+            return jnp.zeros((xq.size, *f.shape[3:]))
+
+        fq = jax.lax.cond(
+            (derivative_x == 0) & (derivative_y == 0) & (derivative_z == 0),
+            derivative0,
+            derivative1,
+        )
+
+    elif method == "linear":
+
+        i = jnp.clip(jnp.searchsorted(x, xq, side="right"), 1, len(x) - 1)
+        j = jnp.clip(jnp.searchsorted(y, yq, side="right"), 1, len(y) - 1)
+        k = jnp.clip(jnp.searchsorted(z, zq, side="right"), 1, len(z) - 1)
+
+        f000 = f[i - 1, j - 1, k - 1]
+        f001 = f[i - 1, j - 1, k]
+        f010 = f[i - 1, j, k - 1]
+        f100 = f[i, j - 1, k - 1]
+        f110 = f[i, j, k - 1]
+        f011 = f[i - 1, j, k]
+        f101 = f[i, j - 1, k]
+        f111 = f[i, j, k]
+        x0 = x[i - 1]
+        x1 = x[i]
+        y0 = y[j - 1]
+        y1 = y[j]
+        z0 = z[k - 1]
+        z1 = z[k]
+        dx = x1 - x0
+        dxi = jnp.where(dx == 0, 0, 1 / dx)
+        dy = y1 - y0
+        dyi = jnp.where(dy == 0, 0, 1 / dy)
+        dz = z1 - z0
+        dzi = jnp.where(dz == 0, 0, 1 / dz)
+
+        dx0 = lambda: jnp.array([x1 - xq, xq - x0])
+        dx1 = lambda: jnp.array([-jnp.ones_like(xq), jnp.ones_like(xq)])
+        dx2 = lambda: jnp.zeros((2, xq.size))
+        dy0 = lambda: jnp.array([y1 - yq, yq - y0])
+        dy1 = lambda: jnp.array([-jnp.ones_like(yq), jnp.ones_like(yq)])
+        dy2 = lambda: jnp.zeros((2, yq.size))
+        dz0 = lambda: jnp.array([z1 - zq, zq - z0])
+        dz1 = lambda: jnp.array([-jnp.ones_like(zq), jnp.ones_like(zq)])
+        dz2 = lambda: jnp.zeros((2, zq.size))
+
+        tx = jax.lax.switch(derivative_x, [dx0, dx1, dx2])
+        ty = jax.lax.switch(derivative_y, [dy0, dy1, dy2])
+        tz = jax.lax.switch(derivative_z, [dz0, dz1, dz2])
+
+        F = jnp.array([[[f000, f001], [f010, f011]], [[f100, f101], [f110, f111]]])
+        fq = (dxi * dyi * dzi * jnp.einsum("lijk...,lk,ik,jk->k...", F, tx, ty, tz).T).T
+
+    elif method in CUBIC_METHODS:
+        if fx is None:
+            fx = approx_df(x, f, method, 0, **kwargs)
+        if fy is None:
+            fy = approx_df(y, f, method, 1, **kwargs)
+        if fz is None:
+            fz = approx_df(z, f, method, 2, **kwargs)
+        if fxy is None:
+            fxy = approx_df(y, fx, method, 1, **kwargs)
+        if fxz is None:
+            fxz = approx_df(z, fx, method, 2, **kwargs)
+        if fyz is None:
+            fyz = approx_df(z, fy, method, 2, **kwargs)
+        if fxyz is None:
+            fxyz = approx_df(z, fxy, method, 2, **kwargs)
+        assert (
+            fx.shape
+            == fy.shape
+            == fz.shape
+            == fxy.shape
+            == fxz.shape
+            == fyz.shape
+            == fxyz.shape
+            == f.shape
+        )
+        i = jnp.clip(jnp.searchsorted(x, xq, side="right"), 1, len(x) - 1)
+        j = jnp.clip(jnp.searchsorted(y, yq, side="right"), 1, len(y) - 1)
+        k = jnp.clip(jnp.searchsorted(z, zq, side="right"), 1, len(z) - 1)
+
+        dx = x[i] - x[i - 1]
+        deltax = xq - x[i - 1]
+        dxi = jnp.where(dx == 0, 0, 1 / dx)
+        tx = deltax * dxi
+
+        dy = y[j] - y[j - 1]
+        deltay = yq - y[j - 1]
+        dyi = jnp.where(dy == 0, 0, 1 / dy)
+        ty = deltay * dyi
+
+        dz = z[k] - z[k - 1]
+        deltaz = zq - z[k - 1]
+        dzi = jnp.where(dz == 0, 0, 1 / dz)
+        tz = deltaz * dzi
+
+        fs = OrderedDict()
+        fs["f"] = f
+        fs["fx"] = fx
+        fs["fy"] = fy
+        fs["fz"] = fz
+        fs["fxy"] = fxy
+        fs["fxz"] = fxz
+        fs["fyz"] = fyz
+        fs["fxyz"] = fxyz
+        fsq = OrderedDict()
+        for ff in fs.keys():
+            for kk in [0, 1]:
+                for jj in [0, 1]:
+                    for ii in [0, 1]:
+                        s = ff + str(ii) + str(jj) + str(kk)
+                        fsq[s] = fs[ff][i - 1 + ii, j - 1 + jj, k - 1 + kk]
+                        if "x" in ff:
+                            fsq[s] = (dx * fsq[s].T).T
+                        if "y" in ff:
+                            fsq[s] = (dy * fsq[s].T).T
+                        if "z" in ff:
+                            fsq[s] = (dz * fsq[s].T).T
+
+        F = jnp.stack([foo for foo in fsq.values()], axis=0).T
+        coef = jnp.vectorize(jnp.matmul, signature="(n,n),(n)->(n)")(A_TRICUBIC, F).T
+        coef = jnp.moveaxis(coef.reshape((4, 4, 4, *coef.shape[1:]), order="F"), 3, 0)
+        return coef
 
 
 @partial(jit, static_argnames=("axis"))
